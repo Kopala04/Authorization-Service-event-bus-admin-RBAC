@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Auth + Events Demo</title>
+  <style>
+    body { font-family: system-ui, Arial; margin: 24px; max-width: 980px; }
+    h1 { margin: 0 0 6px; }
+    .muted { color: #666; margin-bottom: 18px; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .card { border: 1px solid #ddd; border-radius: 10px; padding: 14px; }
+    label { display: block; font-size: 12px; color: #555; margin: 10px 0 6px; }
+    input, textarea { width: 100%; padding: 10px; border-radius: 8px; border: 1px solid #ccc; }
+    textarea { min-height: 90px; font-family: ui-monospace, Menlo, Consolas, monospace; }
+    button { padding: 10px 12px; border-radius: 8px; border: 1px solid #aaa; background: #f7f7f7; cursor: pointer; }
+    button.primary { background: #111; color: #fff; border-color: #111; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    .row { display: flex; gap: 10px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+    .ok { color: #0a7a0a; }
+    .bad { color: #b00020; }
+    pre { background: #0b1020; color: #e7e7e7; padding: 12px; border-radius: 10px; overflow: auto; }
+    code { font-family: ui-monospace, Menlo, Consolas, monospace; }
+    .small { font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h1>Auth + Events Demo</h1>
+  <div class="muted">A tiny frontend to test your FastAPI auth & event bus like a real user.</div>
+
+  <div class="card">
+    <label>API Base URL</label>
+    <input id="apiBase" value="http://127.0.0.1:8000" />
+    <div class="row">
+      <button id="btnLoadTokens">Load tokens from browser</button>
+      <button id="btnClearTokens">Clear tokens</button>
+      <span id="authStatus" class="small muted"></span>
+    </div>
+  </div>
+
+  <div class="grid" style="margin-top:16px;">
+    <div class="card">
+      <h3>Register</h3>
+      <label>Email</label>
+      <input id="regEmail" placeholder="user@example.com" />
+      <label>Password</label>
+      <input id="regPassword" type="password" placeholder="Password123!" />
+      <div class="row">
+        <button class="primary" id="btnRegister">Register</button>
+      </div>
+      <div class="small muted">Expected: 200 OK or 409 if email exists.</div>
+    </div>
+
+    <div class="card">
+      <h3>Login</h3>
+      <label>Email</label>
+      <input id="loginEmail" placeholder="user@example.com" />
+      <label>Password</label>
+      <input id="loginPassword" type="password" placeholder="Password123!" />
+      <div class="row">
+        <button class="primary" id="btnLogin">Login</button>
+        <button id="btnWhoAmI">/auth/me</button>
+      </div>
+      <div class="small muted">Login stores access/refresh tokens in localStorage.</div>
+    </div>
+  </div>
+
+  <div class="grid" style="margin-top:16px;">
+    <div class="card">
+      <h3>Tokens</h3>
+      <label>Access token</label>
+      <textarea id="accessToken" placeholder="(stored after login)"></textarea>
+      <label>Refresh token</label>
+      <textarea id="refreshToken" placeholder="(stored after login)"></textarea>
+      <div class="row">
+        <button id="btnSaveTokens">Save tokens</button>
+        <button id="btnRefresh">Refresh</button>
+        <button id="btnLogout">Logout</button>
+      </div>
+      <div class="small muted">Refresh should return new token pair (rotating refresh).</div>
+    </div>
+
+    <div class="card">
+      <h3>Events</h3>
+      <label>Topic</label>
+      <input id="evTopic" value="user.registered" />
+      <label>Payload (JSON)</label>
+      <textarea id="evPayload">{ "email": "user@example.com" }</textarea>
+      <label>Idempotency key (optional)</label>
+      <input id="evIdem" placeholder="reg-1" />
+
+      <div class="row">
+        <button class="primary" id="btnPublish">Publish</button>
+        <button id="btnConsume">Consume</button>
+        <button id="btnAck">Ack last consumed</button>
+      </div>
+
+      <div class="small muted">
+        Consume locks messages for your consumer. Ack must use the same consumer string.
+      </div>
+
+      <label>Consumer</label>
+      <input id="consumer" value="worker-1" />
+
+      <label>Last consumed event IDs</label>
+      <textarea id="lastIds" placeholder="(filled after consume)"></textarea>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:16px;">
+    <h3>Output</h3>
+    <pre id="out">Ready.</pre>
+  </div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+
+  function log(obj, ok=true) {
+    const out = $("out");
+    const prefix = ok ? "✅ " : "❌ ";
+    const text = typeof obj === "string" ? obj : JSON.stringify(obj, null, 2);
+    out.textContent = prefix + text;
+    $("authStatus").textContent = ok ? "Authenticated (if access token present)" : "Not authenticated / error";
+    $("authStatus").className = ok ? "small ok" : "small bad";
+  }
+
+  function getBase() {
+    return $("apiBase").value.replace(/\/+$/, "");
+  }
+
+  function authHeaders() {
+    const token = $("accessToken").value.trim() || localStorage.getItem("access_token") || "";
+    const h = { "Content-Type": "application/json", "accept": "application/json" };
+    if (token) h["Authorization"] = "Bearer " + token;
+    return h;
+  }
+
+  function saveTokensToStorage() {
+    localStorage.setItem("access_token", $("accessToken").value.trim());
+    localStorage.setItem("refresh_token", $("refreshToken").value.trim());
+  }
+
+  function loadTokensFromStorage() {
+    $("accessToken").value = localStorage.getItem("access_token") || "";
+    $("refreshToken").value = localStorage.getItem("refresh_token") || "";
+  }
+
+  async function api(path, { method="GET", body=null, authed=false } = {}) {
+    const url = getBase() + path;
+    const headers = authed ? authHeaders() : { "Content-Type":"application/json", "accept":"application/json" };
+
+    const res = await fetch(url, {
+      method,
+      headers,
+      body: body ? JSON.stringify(body) : null,
+    });
+
+    const ct = res.headers.get("content-type") || "";
+    const isJson = ct.includes("application/json");
+    const data = isJson ? await res.json() : await res.text();
+
+    if (!res.ok) {
+      throw { status: res.status, data };
+    }
+    return data;
+  }
+
+  // Buttons
+  $("btnLoadTokens").onclick = () => { loadTokensFromStorage(); log("Loaded tokens from browser storage."); };
+  $("btnClearTokens").onclick = () => {
+    localStorage.removeItem("access_token");
+    localStorage.removeItem("refresh_token");
+    $("accessToken").value = "";
+    $("refreshToken").value = "";
+    log("Cleared tokens.");
+  };
+  $("btnSaveTokens").onclick = () => { saveTokensToStorage(); log("Saved tokens."); };
+
+  $("btnRegister").onclick = async () => {
+    try {
+      const data = await api("/auth/register", {
+        method: "POST",
+        body: { email: $("regEmail").value, password: $("regPassword").value }
+      });
+      log(data, true);
+    } catch (e) {
+      log(e, false);
+    }
+  };
+
+  $("btnLogin").onclick = async () => {
+    try {
+      const data = await api("/auth/login", {
+        method: "POST",
+        body: { email: $("loginEmail").value, password: $("loginPassword").value }
+      });
+      // Expect token pair
+      $("accessToken").value = data.access_token || "";
+      $("refreshToken").value = data.refresh_token || "";
+      saveTokensToStorage();
+      log({ message: "Logged in. Tokens stored.", data }, true);
+    } catch (e) {
+      log(e, false);
+    }
+  };
+
+  $("btnWhoAmI").onclick = async () => {
+    try {
+      const data = await api("/auth/me", { method: "GET", authed: true });
+      log(data, true);
+    } catch (e) {
+      log(e, false);
+    }
+  };
+
+  $("btnRefresh").onclick = async () => {
+    try {
+      const refresh = $("refreshToken").value.trim() || localStorage.getItem("refresh_token") || "";
+      const data = await api("/auth/refresh", {
+        method: "POST",
+        body: { refresh_token: refresh }
+      });
+      $("accessToken").value = data.access_token || "";
+      $("refreshToken").value = data.refresh_token || "";
+      saveTokensToStorage();
+      log({ message: "Refreshed token pair.", data }, true);
+    } catch (e) {
+      log(e, false);
+    }
+  };
+
+  $("btnLogout").onclick = async () => {
+    try {
+      const refresh = $("refreshToken").value.trim() || localStorage.getItem("refresh_token") || "";
+      const data = await api("/auth/logout", {
+        method: "POST",
+        body: { refresh_token: refresh },
+        authed: true
+      });
+      localStorage.removeItem("access_token");
+      localStorage.removeItem("refresh_token");
+      $("accessToken").value = "";
+      $("refreshToken").value = "";
+      log(data, true);
+    } catch (e) {
+      log(e, false);
+    }
+  };
+
+  $("btnPublish").onclick = async () => {
+    try {
+      const payload = JSON.parse($("evPayload").value);
+      const data = await api("/events/publish", {
+        method: "POST",
+        authed: true,
+        body: {
+          topic: $("evTopic").value,
+          payload,
+          idempotency_key: $("evIdem").value || null
+        }
+      });
+      log(data, true);
+    } catch (e) {
+      log(e, false);
+    }
+  };
+
+  $("btnConsume").onclick = async () => {
+    try {
+      const data = await api("/events/consume", {
+        method: "POST",
+        authed: true,
+        body: {
+          topic: $("evTopic").value,
+          consumer: $("consumer").value,
+          max_messages: 5,
+          visibility_timeout_seconds: 30
+        }
+      });
+
+      const ids = (data || []).map(x => x.id);
+      $("lastIds").value = ids.join("\n");
+      log(data, true);
+    } catch (e) {
+      log(e, false);
+    }
+  };
+
+  $("btnAck").onclick = async () => {
+    try {
+      const ids = $("lastIds").value.split("\n").map(s => s.trim()).filter(Boolean);
+      const data = await api("/events/ack", {
+        method: "POST",
+        authed: true,
+        body: { consumer: $("consumer").value, event_ids: ids }
+      });
+      log(data, true);
+    } catch (e) {
+      log(e, false);
+    }
+  };
+
+  // on load
+  loadTokensFromStorage();
+  $("authStatus").textContent = "Ready.";
+</script>
+</body>
+</html>
